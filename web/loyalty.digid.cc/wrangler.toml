@@ -1,6 +1,10 @@
 name = "loyalty-digid"
 compatibility_date = "2026-11-13"
 
+# Pages requires an explicit output dir when a wrangler.toml is present,
+# otherwise wrangler warns and ignores the entire config.
+pages_build_output_dir = "."
+
 [[d1_databases]]
 binding = "loyalty_engine"
 database_name = "loyalty-engine"

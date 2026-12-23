@@ -52,17 +52,30 @@ document.addEventListener('DOMContentLoaded', async () => {
     setupTabs();
 });
 
-// Load data from JSON files
+// Load data from the live API (D1-backed), falling back to static JSON snapshots
 async function loadData() {
     try {
         const [providersRes, parametersRes] = await Promise.all([
-            fetch('data/loyalty_providers.json'),
-            fetch('data/loyalty_parameters.json')
+            fetch('/api/providers?limit=2000'),
+            fetch('/api/parameters?limit=2000')
         ]);
+        if (!providersRes.ok || !parametersRes.ok) throw new Error('API not available');
         providersData = await providersRes.json();
         parametersData = await parametersRes.json();
+        // API returns `param_id`; renderer expects `id`
+        parametersData = parametersData.map(p => ({ ...p, id: p.id ?? p.param_id }));
     } catch (err) {
-        console.error('Failed to load data:', err);
+        console.warn('Live API unavailable, falling back to static JSON:', err);
+        try {
+            const [providersRes, parametersRes] = await Promise.all([
+                fetch('data/loyalty_providers.json'),
+                fetch('data/loyalty_parameters.json')
+            ]);
+            providersData = await providersRes.json();
+            parametersData = await parametersRes.json();
+        } catch (err2) {
+            console.error('Failed to load data:', err2);
+        }
     }
 }
 
