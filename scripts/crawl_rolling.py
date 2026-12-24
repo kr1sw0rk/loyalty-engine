@@ -406,7 +406,9 @@ def main() -> int:
         print(f"   status={rec.get('crawl_status')} via={rec.get('fetch_via')} signup={'y' if rec.get('signup_url') else 'n'} "
               f"terms={'y' if rec.get('terms_url') else 'n'} country={rec.get('country_detected') or rec.get('country')}")
         if not args.dry_run and i < len(batch):
-            time.sleep(1.2)  # ScrapingBee courtesy rate limit
+            # CRAWL_DELAY lets the catch-up sweep run slower than the daily timer.
+            time.sleep(float(os.environ.get("CRAWL_DELAY", "1.2")))
+
 
     out_file = OUT / f"crawl_{stamp}.json"
     out_file.write_text(json.dumps(records, indent=2))

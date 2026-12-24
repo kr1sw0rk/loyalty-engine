@@ -49,6 +49,10 @@ def evomi_scrape(url: str, country: str = "us", timeout: int = 90,
 
     Returns {status, html, error, lane, credits}. HTTP 402 means the account is
     out of credit — the request itself is well formed.
+
+    IMPORTANT: this call must NOT go through the crawl egress proxy (HTTPS_PROXY).
+    Evomi's edge sees the proxy's Cloudflare-style block page instead of the API
+    and returns a 403 HTML document, which looks like an Evomi failure but is not.
     """
     key = scraper_key()
     if not key:
@@ -65,11 +69,22 @@ def evomi_scrape(url: str, country: str = "us", timeout: int = 90,
     })
     req = urllib.request.Request(
         f"{SCRAPER_ENDPOINT}?{qs}",
-        headers={"x-api-key": key, "Accept": "text/html,application/json"},
+        headers={
+            "x-api-key": key,
+            "Accept": "text/html,application/json",
+            # Cloudflare fronts this endpoint and 403s the default "Python-urllib/3.x"
+            # UA with an edge block page, which is indistinguishable from an Evomi
+            # error. Always identify as a real client.
+            "User-Agent": "hermes-loyalty-crawler/1.0 (+https://loyalty.digid.cc)",
+        },
         method="GET",
     )
+    # Bypass any ambient proxy for the API call itself.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    saved = {k: os.environ.pop(k) for k in
+             ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy") if k in os.environ}
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with opener.open(req, timeout=timeout) as r:
             raw = r.read().decode("utf-8", "replace")
             return {"status": r.status, "html": raw, "lane": "evomi-scraper"}
     except urllib.error.HTTPError as e:
@@ -77,6 +92,8 @@ def evomi_scrape(url: str, country: str = "us", timeout: int = 90,
         return {"status": e.code, "html": "", "error": payload, "lane": "evomi-scraper"}
     except Exception as e:
         return {"status": 0, "html": "", "error": str(e), "lane": "evomi-scraper"}
+    finally:
+        os.environ.update(saved)
 
 
 def evomi_proxy_get(url: str, country: str = "us", timeout: int = 60) -> dict:
