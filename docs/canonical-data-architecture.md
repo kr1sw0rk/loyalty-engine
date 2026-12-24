@@ -1,6 +1,10 @@
 # Canonical data architecture — Loyalty Engine
 
-Status: **proposed**, designed 2026-12-24. Nothing in this document is deployed.
+Status: **canonical store DEPLOYED 2026-12-24** (Neon project `loyalty-engine`,
+`ancient-smoke-73992023`, aws-eu-central-1, pg17). Schemas, roles and the
+privilege separation are live and verified — see "Verification evidence" at the
+bottom. Steps 2-5 of the migration path (crawler writes staging, review queue,
+D1 mirror cutover) are NOT done.
 
 ## The problem it solves
 
@@ -242,3 +246,30 @@ Anything a Worker reads on every request lives in D1.**
    CLI should come before any per-field UI.
 4. **The crawler still writes to D1 today.** This design is not in force until
    step 4. Until then the overwrite risk described at the top is real and active.
+
+
+## Verification evidence (2026-12-24)
+
+Proof by refused write, run as the `loyalty_crawler` role against the live Neon DB:
+
+```
+crawler role against canonical (must be blocked):
+  BLOCKED  INSERT canonical.provider          permission denied for schema canonical
+  BLOCKED  SELECT canonical.provider          permission denied for schema canonical
+  BLOCKED  SELECT canonical.provider_history  permission denied for schema canonical
+  BLOCKED  UPDATE canonical.provider          permission denied for schema canonical
+  BLOCKED  DELETE canonical.provider          permission denied for schema canonical
+crawler role against staging:
+  ALLOWED  INSERT observation
+  BLOCKED  UPDATE observation                 permission denied for table observation
+```
+
+The last line is deliberate: staging is append-only, so a crawler bug cannot even
+mutate its own earlier suggestions. `applied=24 failed=0` on `0001_canonical.sql`.
+
+Deployed objects: `staging.observation`; `canonical.provider`,
+`canonical.provider_history`, `canonical.review`, `canonical.publish_state`.
+
+Roles: `loyalty_crawler` (INSERT on staging only), `loyalty_publisher`
+(SELECT/INSERT/UPDATE canonical, SELECT/UPDATE staging). Passwords are generated
+per-role and were NOT written to 1P yet — do that before anything else uses them.
