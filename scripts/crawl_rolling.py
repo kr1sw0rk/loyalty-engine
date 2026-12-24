@@ -159,11 +159,18 @@ def scrape(url: str, key: str, country: str, timeout: int = 60) -> dict:
     req = urllib.request.Request(full, headers={"User-Agent": "Mozilla/5.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return {"status": r.status, "html": r.read().decode("utf-8", "replace")}
+            return {"status": r.status,
+                    "html": r.read().decode("utf-8", "replace")}
     except urllib.error.HTTPError as e:
-        return {"status": e.code, "html": "", "error": str(e)}
+        # Drain the body so the connection is reusable, but never let raw bytes
+        # become the error string — they end up in D1 and break the SQL literal.
+        try:
+            e.read()
+        except Exception:
+            pass
+        return {"status": e.code, "html": "", "error": f"HTTP {e.code}"}
     except Exception as e:
-        return {"status": 0, "html": "", "error": str(e)}
+        return {"status": 0, "html": "", "error": f"{type(e).__name__}: {e}"[:300]}
 
 
 def visible_text(html: str, max_chars: int = 20000) -> str:

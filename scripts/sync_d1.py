@@ -209,12 +209,26 @@ def build_parameter_inserts(rows: list) -> list[str]:
 
 
 def sq(v) -> str:
-    """SQL literal."""
+    """SQL literal.
+
+    Untrusted web content reaches this via text_preview/crawl_error, so strip
+    control bytes and undecodable sequences before quoting. Without this, a
+    binary or mis-decoded response produces a D1 400 "unrecognized token" and the
+    whole chunk's write is lost.
+    """
     if v is None:
         return "NULL"
+    if isinstance(v, bool):
+        return "1" if v else "0"
     if isinstance(v, (int, float)):
         return str(v)
-    return "'" + str(v).replace("'", "''") + "'"
+    if isinstance(v, (bytes, bytearray)):
+        v = bytes(v).decode("utf-8", "replace")
+    text = str(v)
+    # Drop C0/C1 control characters except tab/newline, and any lone surrogates.
+    text = "".join(ch for ch in text if ch in "\t\n" or ord(ch) >= 0x20)
+    text = text.encode("utf-8", "replace").decode("utf-8", "replace")
+    return "'" + text.replace("'", "''") + "'"
 
 
 def write_fallback(tok: str) -> tuple[int, int]:
