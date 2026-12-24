@@ -348,8 +348,10 @@ def write_d1(records: list[dict], dry: bool) -> None:
         return
     stmts = []
     for r in records:
-        if r.get("crawl_status") == 0:
-            continue
+        # Failures MUST still be written. Skipping status==0 here is what made the
+        # sweep loop forever: a provider that fails never gets crawl_attempts
+        # incremented or next_crawl_at set, so it keeps sorting to the head of the
+        # queue and re-failing every chunk while blocking the real work behind it.
         cols = ["provider_id", "company_name", "program_name", "sector", "region",
                 "program_url", "estimated_members", "crawl_status", "crawl_error",
                 "html_length", "text_preview", "signup_url", "terms_url", "country",
@@ -437,7 +439,23 @@ def main() -> int:
     print(f"ok={ok}/{len(records)} signup_url={with_signup} terms_url={with_terms}")
 
     write_d1(records, args.dry_run)
-    print("D1 updated" if not args.dry_run else "dry-run: D1 untouched")
+    if args.dry_run:
+        print("dry-run: D1 untouched")
+    else:
+        # Verify rather than assert. The old code printed "D1 updated" no matter
+        # what, which hid a total write failure for an entire sweep.
+        touched = [r for r in records if r.get("provider_id")]
+        if not touched:
+            print("D1: nothing to write")
+        else:
+            ids = ",".join(str(int(r["provider_id"])) for r in touched)
+            try:
+                back = d1(f"SELECT COUNT(*) AS c FROM providers WHERE id IN ({ids}) "
+                          f"AND crawl_attempts > 0 AND crawl_blocked_at IS NOT NULL")
+                n = back[0]["c"] if back else 0
+                print(f"D1 updated: {n}/{len(touched)} provider row(s) stamped")
+            except Exception as e:
+                print(f"D1 write could not be verified: {type(e).__name__}: {str(e)[:120]}")
 
     # Dual-write: mirror into Neon staging as review suggestions. This runs AFTER
     # the D1 write and can never fail the crawl — a lost suggestion is acceptable,
