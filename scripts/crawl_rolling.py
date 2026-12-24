@@ -44,6 +44,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sync_d1 import ACCOUNT_ID, DATABASE_ID, d1, norm, sq, token  # noqa: E402
 
+try:
+    from fetch_lanes import fetch_paid  # noqa: E402
+except ImportError:  # paid lane optional
+    def fetch_paid(url, country="us", timeout=90):
+        return None
+
 REPO = Path(__file__).resolve().parent.parent
 OUT = REPO / "web" / "loyalty.digid.cc" / "data" / "crawl_runs"
 SB_URL = "https://app.scrapingbee.com/api/v1/"
@@ -54,6 +60,8 @@ GEO_COUNTRY = {
     "EEA": "de", "EU": "de", "CH": "ch", "UK": "gb", "US": "us", "CA": "ca",
     "APAC": "sg", "LATAM": "br", "MEA": "ae", "GLOBAL": "us",
 }
+
+BLOCKED_RETRY_DAYS = 14  # slow lane for sites that 403 a datacenter IP
 
 TERMS_HINTS = re.compile(
     r"(terms|conditions|t&c|tnc|agb|bedingungen|conditions-generales|legals?|"
@@ -232,13 +240,18 @@ def pick_batch(limit: int, region_filter: str | None) -> list[dict]:
     cf_direct()  # reads too — never through the egress proxy
 
     where = "WHERE p.program_url IS NOT NULL AND p.program_url <> ''"
+    where += " AND (p.next_crawl_at IS NULL OR p.next_crawl_at <= datetime('now'))"
     if region_filter:
         where += f" AND UPPER(COALESCE(p.geo_scope,'GLOBAL')) = {sq(region_filter.upper())}"
     sql = (
         "SELECT p.id, p.company_name, p.program_name, p.program_url, p.sector, "
         "p.region, p.estimated_members, p.country, p.geo_scope "
         f"FROM providers p {where} "
-        "ORDER BY p.last_crawled_at IS NOT NULL, p.last_crawled_at ASC, p.id ASC "
+        # Never-crawled first, then the stalest successful crawl, then anything whose
+        # backoff has expired. Blocked rows sort last so a healthy queue is not
+        # starved by permanently blocked sites.
+        "ORDER BY COALESCE(p.crawl_blocked,0) ASC, "
+        "p.last_crawled_at IS NOT NULL, p.last_crawled_at ASC, p.id ASC "
         f"LIMIT {int(limit)}"
     )
     return d1(sql)
@@ -270,6 +283,19 @@ def process(provider: dict, key: str, dry: bool) -> dict:
     rec["crawl_status"] = main.get("status", 0)
     rec["fetch_via"] = main.get("via")
     rec["crawl_error"] = main.get("error")
+
+    # Datacenter IPs get 403'd by ~a third of programme sites. Hand those to the
+    # paid residential lane rather than marking them as permanent failures.
+    if rec["crawl_status"] in (403, 429, 503) or (rec["crawl_status"] == 0 and html == ""):
+        paid = fetch_paid(provider["program_url"], cc)
+        if paid and paid.get("status") == 200 and len(paid.get("html", "")) > 2000:
+            html = paid["html"]
+            text = visible_text(html)
+            rec["crawl_status"] = 200
+            rec["fetch_via"] = paid.get("lane")
+        elif paid and paid.get("status") == 402:
+            rec["paid_lane"] = "out-of-credit"
+
     rec["html_length"] = len(html)
     rec["text_preview"] = text[:4000]
     rec["crawl_hash"] = hashlib.sha256(text.encode()).hexdigest()[:16]
@@ -319,13 +345,29 @@ def write_d1(records: list[dict], dry: bool) -> None:
         stmts.append(
             f"INSERT INTO crawled_data ({', '.join(cols)}) VALUES ({', '.join(sq(v) for v in vals)});"
         )
-        stmts.append(
-            f"UPDATE providers SET last_crawled_at = {sq(r.get('crawled_at'))}, "
-            f"crawl_hash = {sq(r.get('crawl_hash'))}, "
-            f"signup_url = COALESCE({sq(r.get('signup_url'))}, signup_url), "
-            f"terms_url = COALESCE({sq(r.get('terms_url'))}, terms_url) "
-            f"WHERE id = {int(r['provider_id'])};"
-        )
+        status = r.get("crawl_status") or 0
+        stamp = sq(r.get("crawled_at"))
+        if status == 200:
+            # Success: schedule the normal rolling revisit.
+            stmts.append(
+                f"UPDATE providers SET last_crawled_at = {stamp}, "
+                f"crawl_hash = {sq(r.get('crawl_hash'))}, "
+                f"crawl_attempts = COALESCE(crawl_attempts,0) + 1, "
+                f"crawl_blocked = 0, crawl_blocked_status = NULL, "
+                f"next_crawl_at = NULL, "
+                f"signup_url = COALESCE({sq(r.get('signup_url'))}, signup_url), "
+                f"terms_url = COALESCE({sq(r.get('terms_url'))}, terms_url) "
+                f"WHERE id = {int(r['provider_id'])};"
+            )
+        else:
+            # Blocked: back off to the slow lane instead of burning daily slots.
+            stmts.append(
+                f"UPDATE providers SET crawl_attempts = COALESCE(crawl_attempts,0) + 1, "
+                f"crawl_blocked = 1, crawl_blocked_status = {status}, "
+                f"crawl_blocked_at = {stamp}, "
+                f"next_crawl_at = datetime({stamp}, '+{BLOCKED_RETRY_DAYS} days') "
+                f"WHERE id = {int(r['provider_id'])};"
+            )
     for i, s in enumerate(stmts, 1):
         cf_direct()  # D1 writes must not go through the crawl egress proxy
         d1(s)

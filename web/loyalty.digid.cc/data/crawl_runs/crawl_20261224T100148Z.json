@@ -1,0 +1,30 @@
+[
+  {
+    "provider_id": 13,
+    "company_name": "Azul Brazilian Airlines",
+    "program_name": "TudoAzul",
+    "sector": "airline",
+    "region": "latin_america",
+    "country": "ZZ",
+    "geo_scope": "LATIN_AMERICA",
+    "legal_geo": "us",
+    "program_url": "https://www.joaazul.com.br",
+    "estimated_members": null,
+    "crawl_status": 0,
+    "note": "dry-run"
+  },
+  {
+    "provider_id": 20,
+    "company_name": "SAS",
+    "program_name": "EuroBonus",
+    "sector": "airline",
+    "region": "europe",
+    "country": "ZZ",
+    "geo_scope": "EUROPE",
+    "legal_geo": "us",
+    "program_url": "https://www.sas.se",
+    "estimated_members": null,
+    "crawl_status": 0,
+    "note": "dry-run"
+  }
+]
