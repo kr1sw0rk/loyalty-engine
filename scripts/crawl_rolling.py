@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Loyalty Engine crawler — geo-aware, D1-direct, rolling 60/day.
+
+What it does per run:
+  1. Picks the next N providers whose `last_crawled_at` is NULL or oldest
+     (rolling queue — the whole corpus cycles continuously at N/day).
+  2. Fetches each programme's signup page, terms page and programme page through
+     ScrapingBee (premium_proxy, geo-targeted country code).
+  3. Extracts signup_url / terms_url / country / geo_scope, plus the text the
+     LLM analyser needs.
+  4. Writes rows to D1 (crawled_data) and updates providers.last_crawled_at
+     and providers.crawl_hash so re-runs are idempotent and resumable.
+  5. Emits a JSON handoff file for analyze.py (LLM field extraction).
+
+Geographic handling: a programme offered in several countries with different
+signup flows/terms is a SEPARATE providers row per country (identity =
+company_name, program_name, country). Discovery is keyed on
+(company_name, program_name, country); the crawler never invents a country,
+it records what it detected and flags variants for review.
+
+Usage:
+  export SCRAPINGBEE_API_KEY=...            # or --key-from-1p
+  export CLOUDFLARE_API_TOKEN=...
+  python3 scripts/crawl_rolling.py --limit 60 --dry-run
+  python3 scripts/crawl_rolling.py --limit 60
+  python3 scripts/crawl_rolling.py --limit 60 --egress http://127.0.0.1:8888
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sync_d1 import ACCOUNT_ID, DATABASE_ID, d1, norm, sq, token  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+OUT = REPO / "web" / "loyalty.digid.cc" / "data" / "crawl_runs"
+SB_URL = "https://app.scrapingbee.com/api/v1/"
+
+# Region -> ScrapingBee country_code (ISO alpha-2 lower). Keeps the crawl
+# representative of what a local user actually sees.
+GEO_COUNTRY = {
+    "EEA": "de", "EU": "de", "CH": "ch", "UK": "gb", "US": "us", "CA": "ca",
+    "APAC": "sg", "LATAM": "br", "MEA": "ae", "GLOBAL": "us",
+}
+
+TERMS_HINTS = re.compile(
+    r"(terms|conditions|t&c|tnc|agb|bedingungen|conditions-generales|legals?|"
+    r"user-agreement|program-rules|membership-terms|allgemeine)",
+    re.I,
+)
+SIGNUP_HINTS = re.compile(
+    r"(join|sign-?up|register|enrol|enroll|anmeld|mitglied-werden|create-account|"
+    r"get-started|become-a-member)",
+    re.I,
+)
+
+
+def warm_headers(url: str = "https://www.google.com/") -> dict:
+    """Browser-like headers. Direct fetches beat a proxy that is out of credit."""
+    host = urllib.parse.urlparse(url).netloc
+    return {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Referer": "https://www.google.com/",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "cross-site",
+        "Sec-Fetch-User": "?1",
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+    }
+
+
+def http_get(url: str, timeout: int = 45) -> dict:
+    """Plain HTTP GET with browser headers. Returns {status, html, error}."""
+    import gzip
+    import zlib
+
+    req = urllib.request.Request(url, headers=warm_headers(url))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            enc = (r.headers.get("Content-Encoding") or "").lower()
+            if enc == "gzip":
+                raw = gzip.decompress(raw)
+            elif enc == "deflate":
+                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+            charset = "utf-8"
+            ct = r.headers.get("Content-Type") or ""
+            m = re.search(r"charset=([\w-]+)", ct)
+            if m:
+                charset = m.group(1)
+            return {"status": r.status, "html": raw.decode(charset, "replace")}
+    except urllib.error.HTTPError as e:
+        return {"status": e.code, "html": "", "error": f"HTTP {e.code}"}
+    except Exception as e:
+        return {"status": 0, "html": "", "error": str(e)}
+
+
+def fetch(url: str, key: str | None, country: str, timeout: int = 60) -> dict:
+    """Fetch a page. Direct first (free); ScrapingBee only when direct is blocked.
+
+    ScrapingBee's 1,000-credit monthly pool runs out fast and its renewal has
+    silently lapsed before, so it is a fallback, not the primary path.
+    """
+    direct = http_get(url, timeout)
+    if direct["status"] == 200 and len(direct["html"]) > 2000:
+        direct["via"] = "direct"
+        return direct
+    if not key:
+        direct["via"] = "direct"
+        return direct
+    sc = scrape(url, key, country, timeout)
+    sc["via"] = "scrapingbee"
+    if sc["status"] == 200 and len(sc.get("html", "")) > 2000:
+        return sc
+    direct["via"] = "direct(blocked)"
+    return direct
+
+
+
+def scrape(url: str, key: str, country: str, timeout: int = 60) -> dict:
+    """Fetch a page through ScrapingBee. Returns {status, html, error}."""
+    params = {
+        "api_key": key,
+        "url": url,
+        "render_js": "false",
+        "premium_proxy": "true",
+        "country_code": country,
+        "block_resources": "true",
+    }
+    full = f"{SB_URL}?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(full, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return {"status": r.status, "html": r.read().decode("utf-8", "replace")}
+    except urllib.error.HTTPError as e:
+        return {"status": e.code, "html": "", "error": str(e)}
+    except Exception as e:
+        return {"status": 0, "html": "", "error": str(e)}
+
+
+def visible_text(html: str, max_chars: int = 20000) -> str:
+    html = re.sub(r"<script[^>]*>.*?</script>", " ", html, flags=re.S | re.I)
+    html = re.sub(r"<style[^>]*>.*?</style>", " ", html, flags=re.S | re.I)
+    text = re.sub(r"<[^>]+>", " ", html)
+    return re.sub(r"\s+", " ", text).strip()[:max_chars]
+
+
+def find_links(html: str, base: str, hints: re.Pattern) -> list[str]:
+    """Absolute links whose href, data-* attribute, JS config or anchor text match.
+
+    Real sites keep their signup/terms links in three places, so all three are
+    scanned: <a href>, framework attributes (data-href, data-url, to=), and
+    inline JSON/JS string literals.
+    """
+    out: list[str] = []
+
+    def add(u: str) -> None:
+        u = u.strip().strip("\\\"'")
+        if not u or u.startswith(("mailto:", "tel:", "javascript:", "#")):
+            return
+        absu = urllib.parse.urljoin(base, u)
+        if absu.startswith("http") and absu not in out:
+            out.append(absu)
+
+    # 1. anchors, by href OR visible text
+    for m in re.finditer(r'<a\s[^>]*href=["\']([^"\'#]+)["\'][^>]*>(.*?)</a>', html, re.S | re.I):
+        href, inner = m.group(1), re.sub(r"<[^>]+>", " ", m.group(2))
+        if hints.search(href) or hints.search(inner):
+            add(href)
+
+    # 2. framework/bundler attributes
+    for m in re.finditer(
+        r'(?:data-href|data-url|data-link|href|to|action)\s*=\s*["\']([^"\']{4,200})["\']',
+        html, re.I,
+    ):
+        if hints.search(m.group(1)):
+            add(m.group(1))
+
+    # 3. JSON / JS string literals that look like paths or absolute URLs
+    for m in re.finditer(r'["\']((?:https?://[^"\'\s]+|/[^"\'\s<>]{3,200}))["\']', html):
+        cand = m.group(1)
+        if hints.search(cand) and len(cand) < 300:
+            add(cand)
+
+    return out
+
+
+def detect_country(html: str, text: str) -> str | None:
+    iso = re.search(r'hreflang=["\']([a-z]{2})-([A-Z]{2})["\']', html)
+    if iso:
+        return iso.group(2)
+    for pat in (r"\bavailable in (?:the )?([A-Z][a-z]+)", r"\bfor residents of (?:the )?([A-Z][a-z]+)"):
+        m = re.search(pat, text)
+        if m:
+            return {"switzerland": "CH", "germany": "DE", "austria": "AT",
+                    "united": "US", "canada": "CA", "singapore": "SG"}.get(m.group(1).lower())
+    return None
+
+
+def pick_batch(limit: int, region_filter: str | None) -> list[dict]:
+    where = "WHERE p.program_url IS NOT NULL AND p.program_url <> ''"
+    if region_filter:
+        where += f" AND UPPER(COALESCE(p.geo_scope,'GLOBAL')) = {sq(region_filter.upper())}"
+    sql = (
+        "SELECT p.id, p.company_name, p.program_name, p.program_url, p.sector, "
+        "p.region, p.estimated_members, p.country, p.geo_scope "
+        f"FROM providers p {where} "
+        "ORDER BY p.last_crawled_at IS NOT NULL, p.last_crawled_at ASC, p.id ASC "
+        f"LIMIT {int(limit)}"
+    )
+    return d1(sql)
+
+
+def process(provider: dict, key: str, dry: bool) -> dict:
+    """Crawl one provider: programme page + best signup + best terms link."""
+    geo = (provider.get("geo_scope") or "GLOBAL").upper()
+    cc = GEO_COUNTRY.get(geo, "us")
+    rec = {
+        "provider_id": provider["id"],
+        "company_name": provider["company_name"],
+        "program_name": provider["program_name"],
+        "sector": provider.get("sector"),
+        "region": provider.get("region"),
+        "country": provider.get("country") or "GLOBAL",
+        "geo_scope": geo,
+        "legal_geo": cc,
+        "program_url": provider["program_url"],
+        "estimated_members": provider.get("estimated_members"),
+    }
+    if dry:
+        rec.update(crawl_status=0, note="dry-run")
+        return rec
+
+    main = fetch(provider["program_url"], key, cc)
+    html = main.get("html", "")
+    text = visible_text(html)
+    rec["crawl_status"] = main.get("status", 0)
+    rec["fetch_via"] = main.get("via")
+    rec["crawl_error"] = main.get("error")
+    rec["html_length"] = len(html)
+    rec["text_preview"] = text[:4000]
+    rec["crawl_hash"] = hashlib.sha256(text.encode()).hexdigest()[:16]
+
+    signups = find_links(html, provider["program_url"], SIGNUP_HINTS)
+    terms = find_links(html, provider["program_url"], TERMS_HINTS)
+    rec["signup_url"] = signups[0] if signups else None
+    rec["terms_url"] = terms[0] if terms else None
+    rec["signup_candidates"] = signups[:5]
+    rec["terms_candidates"] = terms[:5]
+
+    # Follow the terms link once: it is where the geographic split shows up.
+    if rec["terms_url"]:
+        t = fetch(rec["terms_url"], key, cc)
+        if t.get("status") == 200:
+            ttext = visible_text(t["html"], 8000)
+            rec["terms_text"] = ttext[:2500]
+            detected = detect_country(t["html"], ttext)
+            if detected and detected != rec["country"]:
+                rec["country_detected"] = detected
+
+    if not rec.get("country_detected"):
+        d = detect_country(html, text)
+        if d:
+            rec["country_detected"] = d
+
+    rec["crawled_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return rec
+
+
+def write_d1(records: list[dict], dry: bool) -> None:
+    if dry or not records:
+        return
+    stmts = []
+    for r in records:
+        if r.get("crawl_status") == 0:
+            continue
+        cols = ["provider_id", "company_name", "program_name", "sector", "region",
+                "program_url", "estimated_members", "crawl_status", "crawl_error",
+                "html_length", "text_preview", "signup_url", "terms_url", "country",
+                "crawl_hash", "crawled_at"]
+        vals = [r.get("provider_id"), r.get("company_name"), r.get("program_name"),
+                r.get("sector"), r.get("region"), r.get("program_url"),
+                r.get("estimated_members"), r.get("crawl_status"), r.get("crawl_error"),
+                r.get("html_length"), r.get("text_preview"), r.get("signup_url"),
+                r.get("terms_url"), r.get("country"), r.get("crawl_hash"), r.get("crawled_at")]
+        stmts.append(
+            f"INSERT INTO crawled_data ({', '.join(cols)}) VALUES ({', '.join(sq(v) for v in vals)});"
+        )
+        stmts.append(
+            f"UPDATE providers SET last_crawled_at = {sq(r.get('crawled_at'))}, "
+            f"crawl_hash = {sq(r.get('crawl_hash'))}, "
+            f"signup_url = COALESCE({sq(r.get('signup_url'))}, signup_url), "
+            f"terms_url = COALESCE({sq(r.get('terms_url'))}, terms_url) "
+            f"WHERE id = {int(r['provider_id'])};"
+        )
+    for i, s in enumerate(stmts, 1):
+        d1(s)
+        if i % 20 == 0:
+            print(f"  d1 write {i}/{len(stmts)}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--limit", type=int, default=60)
+    ap.add_argument("--region", help="only this geo_scope, e.g. EEA / US / CH")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--egress", help="proxy URL for ScrapingBee calls (e.g. http://127.0.0.1:8888)")
+    args = ap.parse_args()
+
+    if args.egress:
+        os.environ["HTTPS_PROXY"] = args.egress
+        os.environ["HTTP_PROXY"] = args.egress
+        print(f"egress via {args.egress}")
+
+    batch = pick_batch(args.limit, args.region)
+    print(f"rolling batch: {len(batch)} provider(s)")
+    if not batch:
+        print("nothing to crawl (all providers recently crawled)")
+        return 0
+
+    key = os.environ.get("SCRAPINGBEE_API_KEY") if not args.dry_run else None
+    OUT.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    records: list[dict] = []
+
+    for i, p in enumerate(batch, 1):
+        print(f"[{i}/{len(batch)}] {p['company_name']} / {p['program_name']} ({p.get('geo_scope')})")
+        rec = process(p, key, args.dry_run)
+        records.append(rec)
+        print(f"   status={rec.get('crawl_status')} via={rec.get('fetch_via')} signup={'y' if rec.get('signup_url') else 'n'} "
+              f"terms={'y' if rec.get('terms_url') else 'n'} country={rec.get('country_detected') or rec.get('country')}")
+        if not args.dry_run and i < len(batch):
+            time.sleep(1.2)  # ScrapingBee courtesy rate limit
+
+    out_file = OUT / f"crawl_{stamp}.json"
+    out_file.write_text(json.dumps(records, indent=2))
+    print(f"wrote {out_file} ({len(records)} records)")
+
+    ok = sum(1 for r in records if r.get("crawl_status") == 200)
+    with_signup = sum(1 for r in records if r.get("signup_url"))
+    with_terms = sum(1 for r in records if r.get("terms_url"))
+    print(f"ok={ok}/{len(records)} signup_url={with_signup} terms_url={with_terms}")
+
+    write_d1(records, args.dry_run)
+    print("D1 updated" if not args.dry_run else "dry-run: D1 untouched")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
