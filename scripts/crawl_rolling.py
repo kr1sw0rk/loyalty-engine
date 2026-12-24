@@ -165,6 +165,17 @@ def visible_text(html: str, max_chars: int = 20000) -> str:
     return re.sub(r"\s+", " ", text).strip()[:max_chars]
 
 
+def cf_direct() -> None:
+    """Lift the crawl egress proxy for Cloudflare API calls.
+
+    HTTPS_PROXY is set so page fetches leave via oracle2, but the Cloudflare API
+    rejects proxied requests (CONNECT tunnels die with 502). urllib honours
+    HTTPS_PROXY automatically, so it must be removed around D1 calls.
+    """
+    for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+        os.environ.pop(k, None)
+
+
 def find_links(html: str, base: str, hints: re.Pattern) -> list[str]:
     """Absolute links whose href, data-* attribute, JS config or anchor text match.
 
@@ -218,6 +229,8 @@ def detect_country(html: str, text: str) -> str | None:
 
 
 def pick_batch(limit: int, region_filter: str | None) -> list[dict]:
+    cf_direct()  # reads too — never through the egress proxy
+
     where = "WHERE p.program_url IS NOT NULL AND p.program_url <> ''"
     if region_filter:
         where += f" AND UPPER(COALESCE(p.geo_scope,'GLOBAL')) = {sq(region_filter.upper())}"
@@ -314,6 +327,7 @@ def write_d1(records: list[dict], dry: bool) -> None:
             f"WHERE id = {int(r['provider_id'])};"
         )
     for i, s in enumerate(stmts, 1):
+        cf_direct()  # D1 writes must not go through the crawl egress proxy
         d1(s)
         if i % 20 == 0:
             print(f"  d1 write {i}/{len(stmts)}")
