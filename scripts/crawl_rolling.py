@@ -63,6 +63,7 @@ GEO_COUNTRY = {
 }
 
 BLOCKED_RETRY_DAYS = 14  # slow lane for sites that 403 a datacenter IP
+CRAWLED_REVISIT_DAYS = 30  # steady-state cadence for a programme that crawled fine
 
 # Hard ceiling on one provider's entire fetch attempt. Per-request timeouts are not
 # enough: urllib's timeout covers the connect, but a hostile or firewalled host can
@@ -462,13 +463,16 @@ def write_d1(records: list[dict], dry: bool) -> None:
         status = r.get("crawl_status") or 0
         stamp = sq(r.get("crawled_at"))
         if status == 200:
-            # Success: schedule the normal rolling revisit.
+            # Success: schedule the normal rolling revisit. next_crawl_at MUST be set
+            # forward — leaving it NULL means 'due now', so every success re-entered
+            # the queue immediately and the sweep re-crawled the same rows instead of
+            # moving on. NULL is the catch-up signal, not 'done'.
             stmts.append(
                 f"UPDATE providers SET last_crawled_at = {stamp}, "
                 f"crawl_hash = {sq(r.get('crawl_hash'))}, "
                 f"crawl_attempts = COALESCE(crawl_attempts,0) + 1, "
                 f"crawl_blocked = 0, crawl_blocked_status = NULL, "
-                f"next_crawl_at = NULL, "
+                f"next_crawl_at = datetime({stamp}, '+{CRAWLED_REVISIT_DAYS} days'), "
                 f"signup_url = COALESCE({sq(r.get('signup_url'))}, signup_url), "
                 f"terms_url = COALESCE({sq(r.get('terms_url'))}, terms_url) "
                 f"WHERE id = {int(r['provider_id'])};"
