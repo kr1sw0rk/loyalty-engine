@@ -106,14 +106,57 @@ def warm_headers(url: str = "https://www.google.com/") -> dict:
     }
 
 
+def _opener() -> urllib.request.OpenerDirector:
+    """Build an opener that actually routes HTTPS through the egress proxy.
+
+    urllib's default opener only honours HTTP_PROXY for http:// URLs, so every
+    https:// fetch silently went direct — the proxy configured in sweep.sh was never
+    used for a single request. Sites that block a datacenter IP then all failed and
+    were written off as 'blocked site'. Building the opener explicitly, with
+    Basic-auth credentials parsed out of the proxy URL, is what makes HTTPS
+    tunnelling work.
+    """
+    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    if not proxy:
+        return urllib.request.build_opener()
+    u = urllib.parse.urlparse(proxy)
+    handler = urllib.request.ProxyHandler({"https": f"{u.scheme}://{u.hostname}:{u.port}",
+                                           "http": f"{u.scheme}://{u.hostname}:{u.port}"})
+    opener = urllib.request.build_opener(handler)
+    if u.username:
+        pw_mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        pw_mgr.add_password(None, f"{u.scheme}://{u.hostname}:{u.port}",
+                            u.username, urllib.parse.unquote(u.password or ""))
+        opener.add_handler(urllib.request.ProxyBasicAuthHandler(pw_mgr))
+        opener.add_handler(urllib.request.ProxyDigestAuthHandler(pw_mgr))
+    return opener
+
+
+_OPENER: urllib.request.OpenerDirector | None = None
+
+
 def http_get(url: str, timeout: int = 45) -> dict:
     """Plain HTTP GET with browser headers. Returns {status, html, error}."""
     import gzip
     import zlib
 
     req = urllib.request.Request(url, headers=warm_headers(url))
+    global _OPENER
+    if _OPENER is None:
+        _OPENER = _opener()
+    # Proxy-Authorization is set per request, not handled by ProxyBasicAuthHandler:
+    # the handler only reacts to a 407 challenge and, for CONNECT tunnels, urllib
+    # aborts before retrying. Sending the header up front is what actually
+    # authenticates the tunnel.
+    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    if proxy:
+        pu = urllib.parse.urlparse(proxy)
+        if pu.username:
+            import base64
+            cred = f"{pu.username}:{urllib.parse.unquote(pu.password or '')}".encode()
+            req.add_header("Proxy-Authorization", "Basic " + base64.b64encode(cred).decode())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _OPENER.open(req, timeout=timeout) as r:
             raw = r.read()
             enc = (r.headers.get("Content-Encoding") or "").lower()
             if enc == "gzip":

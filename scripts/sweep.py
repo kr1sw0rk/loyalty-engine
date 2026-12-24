@@ -31,6 +31,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+EGRESS_HOST = "152.67.86.81"
+EGRESS_SECRET = "/root/.egress-secret"
 
 
 def remaining() -> int:
@@ -54,6 +56,15 @@ def run_chunk(chunk: int, delay: float, region: str | None) -> tuple[int, str]:
         cmd += ["--region", region]
     env = dict(os.environ)
     env["CRAWL_DELAY"] = str(delay)
+    # The child must not depend on having been launched from sweep.sh. Without the
+    # proxy in its environment the crawler silently goes direct, every site that
+    # blocks a datacenter IP fails, and those failures look like 'blocked site'
+    # rather than 'proxy never applied'. Setting it here makes any launch path work.
+    if "HTTPS_PROXY" not in env and os.path.exists(EGRESS_SECRET):
+        with open(EGRESS_SECRET) as fh:
+            s = fh.read().strip()
+        env["HTTPS_PROXY"] = f"http://x:{s}@{EGRESS_HOST}:8888"
+        env["HTTP_PROXY"] = env["HTTPS_PROXY"]
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
     tail = (proc.stdout + proc.stderr)[-1500:]
     return proc.returncode, tail
