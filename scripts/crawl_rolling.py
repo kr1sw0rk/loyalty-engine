@@ -34,6 +34,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -62,6 +63,14 @@ GEO_COUNTRY = {
 }
 
 BLOCKED_RETRY_DAYS = 14  # slow lane for sites that 403 a datacenter IP
+
+# Hard ceiling on one provider's entire fetch attempt. Per-request timeouts are not
+# enough: urllib's timeout covers the connect, but a hostile or firewalled host can
+# hold a SYN or trickle bytes for far longer than the sweep can afford. A chunk of
+# 120 providers at 3s each assumes every fetch terminates; one provider with no
+# ceiling stalls the whole sweep indefinitely (observed as a SYN-SENT socket to a
+# dead host, chunk 1 running 23+ minutes with zero progress).
+PER_PROVIDER_BUDGET_S = 120
 
 TERMS_HINTS = re.compile(
     r"(terms|conditions|t&c|tnc|agb|bedingungen|conditions-generales|legals?|"
@@ -343,6 +352,49 @@ def process(provider: dict, key: str, dry: bool) -> dict:
     return rec
 
 
+def process_with_deadline(provider: dict, key: str | None, dry: bool) -> dict:
+    """process() with a hard wall-clock ceiling.
+
+    A thread is used rather than a signal because the hang happens inside a blocking
+    socket read, and we want the batch to continue regardless of whether the stuck
+    thread can be interrupted. The abandoned thread is a daemon and dies with the
+    process; its only cost is one leaked socket for the life of the run, which is a
+    far better trade than a stalled sweep.
+    """
+    box: dict = {}
+    done = threading.Event()
+
+    def run():
+        try:
+            box["rec"] = process(provider, key, dry)
+        except Exception as e:
+            box["err"] = e
+        finally:
+            done.set()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    if not done.wait(PER_PROVIDER_BUDGET_S):
+        return {
+            "provider_id": provider.get("id"),
+            "company_name": provider.get("company_name"),
+            "program_name": provider.get("program_name"),
+            "sector": provider.get("sector"),
+            "region": provider.get("region"),
+            "program_url": provider.get("program_url"),
+            "estimated_members": provider.get("estimated_members"),
+            "country": provider.get("country"),
+            "geo_scope": provider.get("geo_scope"),
+            "crawl_status": 0,
+            "crawl_error": f"timeout: no response within {PER_PROVIDER_BUDGET_S}s",
+            "fetch_via": "timeout",
+            "crawled_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+    if "err" in box:
+        raise box["err"]
+    return box["rec"]
+
+
 def write_d1(records: list[dict], dry: bool) -> None:
     if dry or not records:
         return
@@ -420,7 +472,7 @@ def main() -> int:
 
     for i, p in enumerate(batch, 1):
         print(f"[{i}/{len(batch)}] {p['company_name']} / {p['program_name']} ({p.get('geo_scope')})")
-        rec = process(p, key, args.dry_run)
+        rec = process_with_deadline(p, key, args.dry_run)
         records.append(rec)
         print(f"   status={rec.get('crawl_status')} via={rec.get('fetch_via')} signup={'y' if rec.get('signup_url') else 'n'} "
               f"terms={'y' if rec.get('terms_url') else 'n'} country={rec.get('country_detected') or rec.get('country')}")
