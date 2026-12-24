@@ -293,13 +293,23 @@ def process(provider: dict, key: str, dry: bool) -> dict:
 
     # Datacenter IPs get 403'd by ~a third of programme sites. Hand those to the
     # paid residential lane rather than marking them as permanent failures.
-    if rec["crawl_status"] in (403, 429, 503) or (rec["crawl_status"] == 0 and html == ""):
+    # Also route "200 but no text": a JS-rendered shell returns nothing readable,
+    # which hashes to the empty-string digest and is useless to a reviewer. The
+    # paid lane renders JS, so it is the only lane that can recover those pages.
+    empty_content = rec["crawl_status"] == 200 and len(text.strip()) < 200
+    if (rec["crawl_status"] in (403, 429, 503)
+            or (rec["crawl_status"] == 0 and html == "")
+            or empty_content):
         paid = fetch_paid(provider["program_url"], cc)
         if paid and paid.get("status") == 200 and len(paid.get("html", "")) > 2000:
-            html = paid["html"]
-            text = visible_text(html)
-            rec["crawl_status"] = 200
-            rec["fetch_via"] = paid.get("lane")
+            paid_text = visible_text(paid["html"])
+            # Only accept the paid fetch if it actually recovered content.
+            if len(paid_text.strip()) > len(text.strip()):
+                html = paid["html"]
+                text = paid_text
+                rec["crawl_status"] = 200
+                rec["fetch_via"] = paid.get("lane")
+                rec.pop("crawl_error", None)
         elif paid and paid.get("status") == 402:
             rec["paid_lane"] = "out-of-credit"
 
