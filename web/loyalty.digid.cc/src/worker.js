@@ -24,7 +24,7 @@ export default {
             const search = url.searchParams.get("search");
             const limit = parseInt(url.searchParams.get("limit") || "200");
 
-            let query = "SELECT * FROM providers WHERE 1=1";
+            let query = "SELECT * FROM providers_live WHERE 1=1";
             const params = [];
 
             if (sector) {
@@ -79,13 +79,13 @@ export default {
         // Route: /api/stats
         if (path === "/api/stats") {
             const providers = await env.loyalty_engine.prepare(
-                "SELECT COUNT(*) as count FROM providers"
+                "SELECT COUNT(*) as count FROM providers_live"
             ).first();
             const parameters = await env.loyalty_engine.prepare(
                 "SELECT COUNT(*) as count FROM parameters"
             ).first();
             const sectors = await env.loyalty_engine.prepare(
-                "SELECT sector, COUNT(*) as count FROM providers GROUP BY sector ORDER BY count DESC"
+                "SELECT sector, COUNT(*) as count FROM providers_live GROUP BY sector ORDER BY count DESC"
             ).all();
             const crawled = await env.loyalty_engine.prepare(
                 "SELECT COUNT(*) as count FROM crawled_data WHERE crawl_status = 200"
