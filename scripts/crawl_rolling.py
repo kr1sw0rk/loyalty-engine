@@ -428,6 +428,18 @@ def main() -> int:
 
     write_d1(records, args.dry_run)
     print("D1 updated" if not args.dry_run else "dry-run: D1 untouched")
+
+    # Dual-write: mirror into Neon staging as review suggestions. This runs AFTER
+    # the D1 write and can never fail the crawl — a lost suggestion is acceptable,
+    # a lost crawl is not. staging is INSERT-only for this role by design.
+    if not args.dry_run:
+        try:
+            from stage_neon import stage as stage_obs
+            ins, skip = stage_obs(records, run_id=stamp)
+            print(f"staged to Neon: inserted={ins} skipped={skip}")
+        except Exception as e:
+            print(f"staging skipped ({type(e).__name__}: {str(e)[:90]})")
+
     return 0 if ok else 1
 
 
