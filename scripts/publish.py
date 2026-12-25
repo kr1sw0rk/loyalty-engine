@@ -185,13 +185,25 @@ def publish(rows: list[dict]) -> str:
     if d1_query("SELECT snapshot_id FROM mirror_state WHERE id=1")["results"][0]["snapshot_id"] != sid:
         d1_query("DELETE FROM mirror_providers WHERE snapshot_id = ?", [sid])
 
-    placeholders = ", ".join(["?"] * (len(MIRROR_COLS) + 1))
+    placeholders = ", ".join(["?", ] * (len(MIRROR_COLS) + 1))
     cols = ", ".join(MIRROR_COLS + ["snapshot_id"])
-    for i, r in enumerate(rows):
-        vals = [r.get(c) for c in MIRROR_COLS] + [sid]
-        d1_query(f"INSERT OR REPLACE INTO mirror_providers ({cols}) VALUES ({placeholders})", vals)
-        if (i + 1) % 25 == 0:
-            print(f"  uploaded {i + 1}/{len(rows)}")
+    one_row = f"({placeholders})"
+    # One D1 round-trip per row means hundreds of sequential HTTPS calls and a
+    # publish that never finishes; batch them. D1 caps bound parameters per
+    # statement (100 in practice, older limits lower), so size the batch from the
+    # column count rather than assuming a row count.
+    per_stmt = max(1, 100 // (len(MIRROR_COLS) + 1))
+    for start in range(0, len(rows), per_stmt):
+        chunk = rows[start:start + per_stmt]
+        vsql = ", ".join([one_row] * len(chunk))
+        vals: list = []
+        for r in chunk:
+            vals.extend([r.get(c) for c in MIRROR_COLS])
+            vals.append(sid)
+        d1_query(f"INSERT OR REPLACE INTO mirror_providers ({cols}) VALUES {vsql}", vals)
+        done = min(start + per_stmt, len(rows))
+        if done % 100 < per_stmt:
+            print(f"  uploaded {done}/{len(rows)}", flush=True)
 
     # Atomic swap: one row update flips what providers_live resolves to.
     d1_query("""UPDATE mirror_state SET snapshot_id=?, row_count=?,
@@ -250,12 +262,14 @@ def main() -> int:
     mark_published(sid, len(rows))
     print(f"\npublished {sid}")
 
-    # Read back through the view the UI uses — a publish that is not verifiable
-    # through the serving path is not a publish.
-    got = d1_query("SELECT COUNT(*) c, COUNT(signup_url) s FROM providers_live")["results"][0]
-    print(f"verify providers_live: {got['c']} row(s), {got['s']} with signup_url")
+    # Read back through the mirror publish actually wrote. providers_live is a
+    # UNION view (crawl breadth + canonical overrides) and is deliberately larger
+    # than the canonical set, so comparing against it reports a false mismatch.
+    got = d1_query("SELECT COUNT(*) c, COUNT(signup_url) s FROM mirror_providers "
+                   "WHERE snapshot_id = ?", [sid])["results"][0]
+    print(f"verify mirror_providers: {got['c']} row(s), {got['s']} with signup_url")
     if got["c"] != len(rows):
-        print(f"MISMATCH: expected {len(rows)} served rows, got {got['c']}")
+        print(f"MISMATCH: expected {len(rows)} mirrored rows, got {got['c']}")
         return 1
     return 0
 

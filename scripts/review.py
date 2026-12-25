@@ -345,9 +345,9 @@ def cmd_reject(args) -> int:
 
 
 def cmd_bulk(args) -> int:
-    """Approve every safe first-confirmation in one run. The bulk affordance."""
-    if not args.run_id:
-        raise SystemExit("bulk requires --run-id (see `list` for run ids)")
+    """Approve every safe first-confirmation in one run (or --all pending). The bulk affordance."""
+    if not args.run_id and not args.all_pending:
+        raise SystemExit("bulk requires --run-id (see `list` for run ids) or --all for the whole queue")
     applied_obs = applied_fields = skipped = 0
     with connect() as cn:
         cn.autocommit = False
@@ -430,7 +430,12 @@ def main() -> int:
     p.set_defaults(fn=cmd_reject)
 
     p = sub.add_parser("bulk", help="approve all safe first-confirmations in a run")
-    p.add_argument("--run-id", required=True)
+    # A first-pass sweep spans many run ids; requiring one made the bulk class
+    # unusable exactly when it matters most, so --all covers the whole queue and
+    # classification still gates every row.
+    p.add_argument("--run-id")
+    p.add_argument("--all", dest="all_pending", action="store_true",
+                   help="every pending observation, not just one run")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--as", dest="as_user")
     p.set_defaults(fn=cmd_bulk)

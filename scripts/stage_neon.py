@@ -116,6 +116,23 @@ def is_reviewable(rec: dict) -> bool:
     return True
 
 
+def _clean(s) -> str:
+    """Strip characters Postgres text cannot hold.
+
+    Untrusted page text is the payload, and it arrives with raw bytes, NULs and
+    control characters. A single \\u0000 in one record aborts the entire chunk
+    transaction, so the sanitising has to happen here — in the payload builder —
+    rather than in each caller, because callers multiply and one will forget.
+    """
+    if s is None:
+        return ""
+    if isinstance(s, bytes):
+        s = s.decode("utf-8", "replace")
+    s = s.replace("\x00", " ")
+    # C0/C1 controls other than tab and newline, which are harmless in text.
+    return "".join(ch for ch in s if ch in "\t\n" or not ("\x00" <= ch <= "\x1f" or "\x7f" <= ch <= "\x9f"))
+
+
 def stage(records: list[dict], run_id: str | None = None) -> tuple[int, int]:
     """Write observations. Returns (inserted, skipped). Never raises."""
     cn = connection()
@@ -132,28 +149,39 @@ def stage(records: list[dict], run_id: str | None = None) -> tuple[int, int]:
                     continue
                 payload = {
                     "d1_provider_id": r.get("provider_id"),
-                    "company_name": r.get("company_name"),
-                    "program_name": r.get("program_name"),
-                    "sector": r.get("sector"),
-                    "program_url": r.get("program_url"),
-                    "signup_url": r.get("signup_url"),
-                    "terms_url": r.get("terms_url"),
+                    "company_name": _clean(r.get("company_name")),
+                    "program_name": _clean(r.get("program_name")),
+                    "sector": _clean(r.get("sector")),
+                    "program_url": _clean(r.get("program_url")),
+                    "signup_url": _clean(r.get("signup_url")),
+                    "terms_url": _clean(r.get("terms_url")),
                     "estimated_members": r.get("estimated_members"),
-                    "country": r.get("country_detected") or r.get("country"),
-                    "geo_scope": r.get("geo_scope"),
-                    "fetch_via": r.get("fetch_via"),
+                    "country": _clean(r.get("country_detected") or r.get("country")),
+                    "geo_scope": _clean(r.get("geo_scope")),
+                    "fetch_via": _clean(r.get("fetch_via")),
                     # Truncated on purpose: staging is a review queue, not an archive.
-                    "text_preview": (r.get("text_preview") or "")[:2500],
+                    "text_preview": _clean(r.get("text_preview"))[:2500],
                 }
-                cur.execute(INSERT_SQL, (
-                    provider_key(r),
-                    r.get("fetch_via") or "direct",
-                    r.get("crawl_status"),
-                    r.get("crawl_hash"),
-                    json.dumps(payload),
-                    run_id or r.get("crawled_at"),
-                    r.get("crawled_at"),
-                ))
+                # A row that still cannot be encoded must not take the chunk with it,
+                # and a failed statement poisons the transaction until rollback — so
+                # wrap each insert in a savepoint rather than just catching the error.
+                try:
+                    cur.execute("SAVEPOINT obs_row")
+                    cur.execute(INSERT_SQL, (
+                        _clean(provider_key(r)),
+                        _clean(r.get("fetch_via")) or "direct",
+                        r.get("crawl_status"),
+                        r.get("crawl_hash"),
+                        json.dumps(payload),
+                        run_id or _clean(r.get("crawled_at")),
+                        r.get("crawled_at"),
+                    ))
+                    cur.execute("RELEASE SAVEPOINT obs_row")
+                except Exception as e:
+                    cur.execute("ROLLBACK TO SAVEPOINT obs_row")
+                    skipped += 1
+                    print(f"  row {r.get('provider_id')} skipped: {type(e).__name__}", file=sys.stderr)
+                    continue
                 if cur.rowcount:
                     inserted += 1
                 else:

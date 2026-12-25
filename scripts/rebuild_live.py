@@ -53,7 +53,21 @@ SELECT
     c.crawl_blocked                                     AS crawl_blocked,
     CASE WHEN k.program_url IS NOT NULL THEN 1 ELSE 0 END AS confirmed
 FROM providers c
-LEFT JOIN canonical_mirror k ON k.program_url = c.program_url
+LEFT JOIN (
+    -- Canonical holds several programme variants per URL (12 on all.accor.com).
+    -- Joining the raw table multiplied every crawled row by the variant count and
+    -- inflated the served set from 953 to 1205. Collapse to one row per URL first.
+    -- MIN() over aggregates skips NULLs, so a confirmed value is never replaced by
+    -- NULL just because a sibling variant lacks it.
+    SELECT program_url,
+           MIN(program_name)      AS program_name,
+           MIN(signup_url)        AS signup_url,
+           MIN(terms_url)         AS terms_url,
+           MIN(estimated_members) AS estimated_members,
+           MIN(country)           AS country
+    FROM canonical_mirror
+    GROUP BY program_url
+) k ON k.program_url = c.program_url
 """
 
 
@@ -84,14 +98,22 @@ def main() -> int:
         )""")
     publish.d1_query("CREATE INDEX IF NOT EXISTS idx_canon_url ON canonical_mirror(program_url)")
 
-    for r in canon:
+    # Batch the mirror refresh: one D1 round-trip per row makes a few hundred rows
+    # take minutes and look like a hang. Same parameter-count cap as publish().
+    ph = "(?,?,?,?,?,?,?)"
+    per_stmt = max(1, 100 // 7)
+    for start in range(0, len(canon), per_stmt):
+        chunk = canon[start:start + per_stmt]
+        vsql = ", ".join([ph] * len(chunk))
+        vals: list = []
+        for r in chunk:
+            vals.extend([r.get("provider_key"), r.get("program_url"), r.get("program_name"),
+                         r.get("signup_url"), r.get("terms_url"), r.get("estimated_members"),
+                         r.get("country")])
         publish.d1_query(
             "INSERT OR REPLACE INTO canonical_mirror "
             "(provider_key, program_url, program_name, signup_url, terms_url, "
-            " estimated_members, country) VALUES (?,?,?,?,?,?,?)",
-            [r.get("provider_key"), r.get("program_url"), r.get("program_name"),
-             r.get("signup_url"), r.get("terms_url"), r.get("estimated_members"),
-             r.get("country")])
+            " estimated_members, country) VALUES " + vsql, vals)
     print(f"canonical_mirror refreshed: {len(canon)} row(s)")
 
     # SQLite has no CREATE OR REPLACE VIEW — drop first, then create.
