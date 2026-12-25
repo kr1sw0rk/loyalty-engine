@@ -24,8 +24,10 @@ The code below is exercised and correct; it is the credit that is missing.
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -128,11 +130,64 @@ def evomi_proxy_get(url: str, country: str = "us", timeout: int = 60) -> dict:
         return {"status": 0, "html": "", "error": str(e), "lane": "evomi-proxy"}
 
 
+BROWSERLESS_URL = os.environ.get("BROWSERLESS_URL", "http://100.64.0.6:3003")
+
+
+def browserless_render(url: str, timeout: int = 60, **_ignored) -> dict:
+    """Render JS through the self-hosted headless Chromium on oracle1 (browserless).
+
+    Free + open-source. This is the JS-render lane: it recovers pages that are a
+    client-side shell (200 but no readable text) that direct/proxy fetch cannot.
+    Egress is oracle1's OCI IP. Returns {status, html, error, lane} to match the
+    other lanes. NOTE: must NOT go through the crawl egress proxy (HTTPS_PROXY) —
+    it talks tailnet-only to 100.64.0.6:3003.
+    """
+    body = json.dumps({
+        "url": url,
+        "gotoOptions": {"waitUntil": "networkidle0", "timeout": timeout * 1000},
+    }).encode()
+    req = urllib.request.Request(
+        BROWSERLESS_URL.rstrip("/") + "/content",
+        data=body,
+        headers={"Content-Type": "application/json",
+                 "User-Agent": "Mozilla/5.0 (loyalty-crawler)"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+        return {"status": 200, "html": raw, "lane": "browserless-render"}
+    except urllib.error.HTTPError as e:
+        payload = e.read().decode("utf-8", "replace")[:300]
+        return {"status": e.code, "html": "", "error": payload, "lane": "browserless-render"}
+    except Exception as e:  # noqa: BLE001
+        return {"status": 0, "html": "", "error": str(e), "lane": "browserless-render"}
+
+
+def _readable(html: str) -> str:
+    """Strip tags and collapse whitespace — the only honest measure of content.
+
+    Byte count cannot distinguish a real page from an Akamai deny page or a
+    "high demand" placeholder: those run 6–9 KB of markup carrying under 200 bytes
+    of text. Kept local (no BS4 dependency) because fetch_lanes must import on
+    every host without extra packages.
+    """
+    txt = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", html or "")
+    txt = re.sub(r"(?s)<[^>]+>", " ", txt)
+    txt = html_lib.unescape(txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
 def fetch_paid(url: str, country: str = "us", timeout: int = 90) -> dict | None:
     """Try the paid lanes in order. Returns None when none of them produced HTML."""
-    for lane in (evomi_scrape, evomi_proxy_get):
+    # browserless-render is FREE + self-hosted, so it is tried first; Evomi
+    # (paid) is the fallback. The 402 short-circuit stays for the Evomi balance.
+    # The success test is readable text, not byte count: block/placeholder pages
+    # are several KB of HTML with a few dozen bytes of actual content.
+    for lane in (browserless_render, evomi_scrape, evomi_proxy_get):
         res = lane(url, country=country, timeout=timeout)
-        if res.get("status") == 200 and len(res.get("html", "")) > 2000:
+        if res.get("status") == 200 and len(_readable(res.get("html", ""))) > 200:
             return res
         if res.get("status") == 402:
             # Out of credit — no point trying the next Evomi lane on the same balance

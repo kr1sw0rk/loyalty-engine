@@ -160,10 +160,20 @@ def http_get(url: str, timeout: int = 45) -> dict:
         with _OPENER.open(req, timeout=timeout) as r:
             raw = r.read()
             enc = (r.headers.get("Content-Encoding") or "").lower()
-            if enc == "gzip":
-                raw = gzip.decompress(raw)
+            # Some servers (southwest.com) send gzip bytes with a misleading or
+            # absent Content-Encoding, so trusting the header alone yields 1.7 KB of
+            # binary garbage that scores as 1432 "characters" of text and is stored
+            # as a successful crawl. Sniff the magic bytes as well.
+            if enc == "gzip" or raw[:2] == b"\x1f\x8b":
+                try:
+                    raw = gzip.decompress(raw)
+                except Exception:
+                    pass
             elif enc == "deflate":
-                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+                try:
+                    raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+                except Exception:
+                    pass
             charset = "utf-8"
             ct = r.headers.get("Content-Type") or ""
             m = re.search(r"charset=([\w-]+)", ct)
@@ -176,6 +186,25 @@ def http_get(url: str, timeout: int = 45) -> dict:
         return {"status": 0, "html": "", "error": str(e)}
 
 
+def _looks_like_page(html: str, min_text: int = 400) -> bool:
+    """True when a fetch produced real readable content.
+
+    Every gate in this crawler used to be `len(html) > 2000`, which passes on
+    Akamai deny pages (289 B), "high demand" placeholders (8.9 KB), and 200s
+    carrying raw gzip (1.7 KB of mojibake). All three then got stored as successful
+    crawls and polluted the corpus. Readability is the honest test; the byte count
+    only guards against a 200 that carries nothing at all.
+    """
+    if not html or len(html) < 400:
+        return False
+    text = visible_text(html)
+    if len(text) < min_text:
+        return False
+    # Binary junk decodes into runs of replacement/control characters.
+    noise = sum(1 for ch in text[:2000] if ch == "\ufffd" or (ord(ch) < 32 and ch not in "\t\n\r"))
+    return noise < len(text[:2000]) * 0.1
+
+
 def fetch(url: str, key: str | None, country: str, timeout: int = 60) -> dict:
     """Fetch a page. Direct first (free); ScrapingBee only when direct is blocked.
 
@@ -183,11 +212,18 @@ def fetch(url: str, key: str | None, country: str, timeout: int = 60) -> dict:
     silently lapsed before, so it is a fallback, not the primary path.
     """
     direct = http_get(url, timeout)
-    if direct["status"] == 200 and len(direct["html"]) > 2000:
+    # Accept the direct fetch only when it yields readable content. A byte-count
+    # test passes on denial pages, and a 200 carrying binary junk (un-decompressed
+    # gzip) also passes it, so both would silently become a "successful" crawl.
+    if direct["status"] == 200 and _looks_like_page(direct.get("html", "")):
         direct["via"] = "direct"
         return direct
     if not key:
-        direct["via"] = "direct"
+        # No scraping key configured: report the direct attempt honestly. Labelling
+        # a rejected payload "direct" made process() store 1432 chars of binary
+        # junk as a successful crawl (southwest.com), and it also stopped the
+        # free browserless lane from ever being tried.
+        direct["via"] = "direct(blocked)"
         return direct
     sc = scrape(url, key, country, timeout)
     sc["via"] = "scrapingbee"
@@ -349,12 +385,22 @@ def process(provider: dict, key: str, dry: bool) -> dict:
     # Also route "200 but no text": a JS-rendered shell returns nothing readable,
     # which hashes to the empty-string digest and is useless to a reviewer. The
     # paid lane renders JS, so it is the only lane that can recover those pages.
+    # `garbage` catches a 200 whose body is binary (southwest.com serves gzip bytes
+    # under a misleading header): visible_text turns it into 1432 chars of mojibake
+    # that passes a length test and would be stored as a successful crawl.
+    garbage = rec["crawl_status"] == 200 and not _looks_like_page(html)
     empty_content = rec["crawl_status"] == 200 and len(text.strip()) < 200
     if (rec["crawl_status"] in (403, 429, 503)
             or (rec["crawl_status"] == 0 and html == "")
-            or empty_content):
+            or empty_content
+            or garbage):
         paid = fetch_paid(provider["program_url"], cc)
-        if paid and paid.get("status") == 200 and len(paid.get("html", "")) > 2000:
+        # A 200 with a large body is not success: britishairways returns an 8.9 KB
+        # "high demand" placeholder and aeromexico a 6.4 KB Akamai deny page, both
+        # of which pass a byte-count gate and would be stored as real crawls.
+        # Judge on readable text, and let the caller's own text-length comparison
+        # decide whether the escalation actually recovered anything.
+        if paid and paid.get("status") == 200 and len(visible_text(paid.get("html", "")).strip()) > 200:
             paid_text = visible_text(paid["html"])
             # Only accept the paid fetch if it actually recovered content.
             if len(paid_text.strip()) > len(text.strip()):
